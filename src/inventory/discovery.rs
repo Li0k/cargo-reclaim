@@ -11,6 +11,7 @@ use super::stale_deps::append_stale_deps_candidates;
 use super::stale_incremental::append_stale_incremental_candidates;
 use crate::error::ReclaimResult;
 use crate::model::TargetEvidence;
+use crate::path_safety::DirectoryKey;
 use crate::planner::{PlannerCandidate, TargetContext};
 use crate::policy::PolicyKind;
 
@@ -59,7 +60,7 @@ struct Discovery<'a> {
     root: &'a Path,
     options: &'a InventoryOptions,
     delete_roots: HashSet<&'a Path>,
-    seen: HashMap<PathBuf, Searches>,
+    seen: HashMap<DirectoryKey, Searches>,
     fingerprints: FingerprintIndex,
     deps: Vec<PathBuf>,
     incremental: Vec<PathBuf>,
@@ -133,8 +134,9 @@ impl Discovery<'_> {
             }
         }
 
-        let canonical = fs::canonicalize(&path).map_err(|e| inventory_read_error(&path, e))?;
-        search.enter(self.seen.entry(canonical).or_default());
+        let key =
+            DirectoryKey::new(&path, &metadata).map_err(|e| inventory_read_error(&path, e))?;
+        search.enter(self.seen.entry(key).or_default());
         if search == Searches::default() {
             return Ok(());
         }

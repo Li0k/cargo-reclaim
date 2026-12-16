@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::ReclaimResult;
 use crate::model::TargetEvidence;
+use crate::path_safety::DirectoryKey;
 
-use super::cargo::detect_cargo_project;
+use super::cargo::detect_project_in_directory;
 use super::cargo_config::{
     CargoConfigProblem, CargoConfigUnsupported, CargoConfigUnsupportedReason,
     resolve_project_output_dirs,
@@ -87,7 +88,7 @@ fn scan_path(
     options: &ScannerOptions,
     project_context: Option<&ProjectScanContext>,
     root_device: Option<u64>,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
     emitted_targets: &mut HashSet<PathBuf>,
     items: &mut Vec<ScanItem>,
 ) -> ReclaimResult<()> {
@@ -135,8 +136,8 @@ fn scan_path(
         return Ok(());
     }
 
-    if let Ok(canonical_path) = fs::canonicalize(path)
-        && !visited_dirs.insert(canonical_path)
+    if let Ok(key) = DirectoryKey::new(path, &metadata)
+        && !visited_dirs.insert(key)
     {
         push_skipped(items, path, ScanSkipReason::AlreadyVisited);
         return Ok(());
@@ -147,7 +148,7 @@ fn scan_path(
         return Ok(());
     }
 
-    let project = detect_cargo_project(path);
+    let project = detect_project_in_directory(path);
     let local_project_context = if let Some(project) = project {
         let output_dirs = resolve_project_output_dirs(&project.root_path)?;
         for problem in &output_dirs.problems {
@@ -402,6 +403,9 @@ fn is_under_default_ignored_dir(path: &Path) -> bool {
 }
 
 fn is_configured_ignored(path: &Path, options: &ScannerOptions) -> bool {
+    if options.ignored_paths.is_empty() {
+        return false;
+    }
     let normalized_path = lexically_normalize(path);
     options
         .ignored_paths
@@ -410,6 +414,9 @@ fn is_configured_ignored(path: &Path, options: &ScannerOptions) -> bool {
 }
 
 fn is_configured_skipped(path: &Path, options: &ScannerOptions) -> bool {
+    if options.skipped_paths.is_empty() {
+        return false;
+    }
     let normalized_path = lexically_normalize(path);
     options.skipped_paths.iter().any(|skipped| {
         let skipped = lexically_normalize(skipped);

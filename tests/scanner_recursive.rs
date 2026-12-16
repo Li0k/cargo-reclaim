@@ -374,3 +374,22 @@ fn regular_file_ignores_still_have_a_receipt() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn distinct_directories_with_identical_names_are_scanned_independently()
+-> Result<(), Box<dyn Error>> {
+    let _guard = test_lock()?;
+    let temp = TestTemp::new("scanner_distinct_directories")?;
+    let roots = [temp.path().join("a/project"), temp.path().join("b/project")];
+    for project in &roots {
+        fs::create_dir_all(project.join("target"))?;
+        write_manifest(project)?;
+    }
+    let items = scan_roots([temp.path()], &ScannerOptions::default())?;
+    for project in roots {
+        assert!(
+            target_candidates(&items).any(|candidate| candidate.path == project.join("target"))
+        );
+    }
+    Ok(())
+}

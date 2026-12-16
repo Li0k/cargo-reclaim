@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rayon::prelude::*;
 
 use crate::error::{ReclaimError, ReclaimResult};
 use crate::model::{PathKind, PathSnapshot};
+use crate::path_safety::DirectoryKey;
 
 use super::foundation::{InventoryOptions, is_configured_skipped, normalize_target_relative_child};
 
@@ -101,7 +102,7 @@ struct MeasuredPath {
 fn measure_path(
     path: &Path,
     options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
     deep_directory_measurement: bool,
 ) -> ReclaimResult<MeasuredPath> {
     measure_path_with_symlink_policy(
@@ -116,7 +117,7 @@ fn measure_path(
 fn measure_path_with_symlink_policy(
     path: &Path,
     options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
     deep_directory_measurement: bool,
     reject_unfollowed_symlink: bool,
 ) -> ReclaimResult<MeasuredPath> {
@@ -151,7 +152,7 @@ fn measure_path_with_symlink_policy(
 fn measure_followed_path(
     path: &Path,
     options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
     deep_directory_measurement: bool,
 ) -> ReclaimResult<MeasuredPath> {
     let metadata = fs::metadata(path).map_err(|error| inventory_read_error(path, error))?;
@@ -168,7 +169,7 @@ fn measure_from_metadata(
     path: &Path,
     metadata: Metadata,
     options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
     deep_directory_measurement: bool,
 ) -> ReclaimResult<MeasuredPath> {
     let modified = metadata.modified().ok();
@@ -183,7 +184,7 @@ fn measure_from_metadata(
 
     if metadata.is_dir() {
         let size_bytes = if deep_directory_measurement {
-            measure_directory(path, options, visited_dirs)?
+            measure_directory(path, &metadata, options, visited_dirs)?
         } else {
             metadata.len()
         };
@@ -203,23 +204,25 @@ fn measure_from_metadata(
 
 fn measure_directory(
     path: &Path,
+    metadata: &Metadata,
     options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
 ) -> ReclaimResult<u64> {
-    let canonical_path =
-        fs::canonicalize(path).map_err(|error| inventory_read_error(path, error))?;
-    if !visited_dirs.insert(canonical_path) {
+    let key =
+        DirectoryKey::new(path, metadata).map_err(|error| inventory_read_error(path, error))?;
+    if !visited_dirs.insert(key) {
         return Ok(0);
     }
 
     let mut size_bytes = 0_u64;
     for entry in fs::read_dir(path).map_err(|error| inventory_read_error(path, error))? {
         let entry = entry.map_err(|error| inventory_read_error(path, error))?;
-        if is_configured_skipped(&entry.path(), options) {
+        let child_path = entry.path();
+        if is_configured_skipped(&child_path, options) {
             continue;
         }
         let measured =
-            measure_path_with_symlink_policy(&entry.path(), options, visited_dirs, true, false)?;
+            measure_path_with_symlink_policy(&child_path, options, visited_dirs, true, false)?;
         size_bytes = size_bytes.saturating_add(measured.size_bytes);
     }
 
@@ -251,7 +254,7 @@ fn inventory_read_error(path: &Path, error: io::Error) -> ReclaimError {
     }
 }
 
-type SharedVisitedDirs = Arc<Mutex<HashSet<PathBuf>>>;
+type SharedVisitedDirs = Arc<Mutex<HashSet<DirectoryKey>>>;
 
 fn measure_path_parallel(
     path: &Path,
@@ -343,7 +346,7 @@ fn measure_from_metadata_parallel(
 
     if metadata.is_dir() {
         let size_bytes = if deep_directory_measurement {
-            measure_directory_parallel(path, options, visited_dirs)?
+            measure_directory_parallel(path, &metadata, options, visited_dirs)?
         } else {
             metadata.len()
         };
@@ -363,14 +366,15 @@ fn measure_from_metadata_parallel(
 
 fn measure_directory_parallel(
     path: &Path,
+    metadata: &Metadata,
     options: &InventoryOptions,
     visited_dirs: &SharedVisitedDirs,
 ) -> ReclaimResult<u64> {
-    let canonical_path =
-        fs::canonicalize(path).map_err(|error| inventory_read_error(path, error))?;
+    let key =
+        DirectoryKey::new(path, metadata).map_err(|error| inventory_read_error(path, error))?;
     {
         let mut visited_dirs = lock_visited_dirs(path, visited_dirs)?;
-        if !visited_dirs.insert(canonical_path) {
+        if !visited_dirs.insert(key) {
             return Ok(0);
         }
     }
@@ -406,7 +410,7 @@ fn measure_directory_parallel(
 fn lock_visited_dirs<'a>(
     path: &Path,
     visited_dirs: &'a SharedVisitedDirs,
-) -> ReclaimResult<MutexGuard<'a, HashSet<PathBuf>>> {
+) -> ReclaimResult<MutexGuard<'a, HashSet<DirectoryKey>>> {
     visited_dirs
         .lock()
         .map_err(|error| ReclaimError::InventoryRead {

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::classifier::classify_target_relative_path;
 use crate::error::{ReclaimError, ReclaimResult};
 use crate::model::{ArtifactClass, PathKind, PathSnapshot, TargetEvidence};
+use crate::path_safety::DirectoryKey;
 use crate::planner::{PlannerCandidate, TargetContext};
 
 use super::foundation::{
@@ -76,7 +77,7 @@ fn collect_child_candidates(
     evidence: &TargetEvidence,
     target_context: &TargetContext,
     options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<DirectoryKey>,
     candidates: &mut Vec<PlannerCandidate>,
 ) -> ReclaimResult<()> {
     let full_path = target_root.join(&child_path);
@@ -137,9 +138,9 @@ fn collect_child_candidates(
             return Ok(());
         }
 
-        let canonical_path = fs::canonicalize(&full_path)
+        let key = DirectoryKey::new(&full_path, &metadata)
             .map_err(|error| inventory_read_error(&full_path, error))?;
-        if !visited_dirs.insert(canonical_path) {
+        if !visited_dirs.insert(key) {
             return Ok(());
         }
 

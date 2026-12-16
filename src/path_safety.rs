@@ -5,6 +5,30 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
+/// Key for cycle detection within a single walk. Never persist this key or
+/// reuse it for exclusions, apply-time checks or accounting regular files.
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub(crate) enum DirectoryKey {
+    #[cfg(target_os = "macos")]
+    Object(FileIdentity),
+    Canonical(PathBuf),
+}
+
+impl DirectoryKey {
+    pub(crate) fn new(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        debug_assert!(metadata.is_dir());
+        // On macOS realpath walks the entire ancestor chain. We already
+        // have the device and inode of the directory (after following any
+        // permitted symlink). Keep canonical paths on other platforms,
+        // including Linux where separate bind mounts can share an inode.
+        #[cfg(target_os = "macos")]
+        if metadata.ino() != 0 {
+            return Ok(Self::Object((metadata.dev(), metadata.ino())));
+        }
+        fs::canonicalize(path).map(Self::Canonical)
+    }
+}
+
 pub(crate) struct ProtectedPaths(Vec<ProtectedPath>);
 
 struct ProtectedPath {

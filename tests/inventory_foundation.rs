@@ -277,3 +277,29 @@ impl Drop for TestTemp {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn snapshots_deduplicate_directory_aliases_but_count_each_regular_file_name()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+    let temp = TestTemp::new("inventory_directory_aliases")?;
+    let target = temp.path().join("target");
+    let deps = target.join("debug/deps");
+    fs::create_dir_all(&deps)?;
+    fs::write(deps.join("lib.rlib"), b"abcd")?;
+    fs::hard_link(deps.join("lib.rlib"), deps.join("copy.rlib"))?;
+    symlink(&deps, target.join("alias"))?;
+    symlink(&target, deps.join("back"))?;
+    let options = InventoryOptions {
+        follow_symlinks: true,
+        ..InventoryOptions::default()
+    };
+    assert_eq!(snapshot_path(&target, &options)?.size_bytes, 8);
+    assert_eq!(snapshot_path_parallel(&target, &options)?.size_bytes, 8);
+    // No visited state or stale byte counts may survive into the next walk.
+    fs::write(deps.join("new"), b"xyz")?;
+    assert_eq!(snapshot_path(&target, &options)?.size_bytes, 11);
+    assert_eq!(snapshot_path_parallel(&target, &options)?.size_bytes, 11);
+    Ok(())
+}

@@ -8,10 +8,7 @@ pub fn detect_cargo_project(path: impl AsRef<Path>) -> Option<CargoProject> {
     let path = path.as_ref();
 
     if path.is_dir() {
-        let manifest_path = path.join(CARGO_MANIFEST);
-        return manifest_path
-            .is_file()
-            .then(|| CargoProject::new(manifest_path, path.to_path_buf()));
+        return detect_project_in_directory(path);
     }
 
     if path.is_file() && path.file_name().is_some_and(|name| name == CARGO_MANIFEST) {
@@ -20,6 +17,13 @@ pub fn detect_cargo_project(path: impl AsRef<Path>) -> Option<CargoProject> {
     }
 
     None
+}
+
+pub(super) fn detect_project_in_directory(path: &Path) -> Option<CargoProject> {
+    let manifest_path = path.join(CARGO_MANIFEST);
+    manifest_path
+        .is_file()
+        .then(|| CargoProject::new(manifest_path, path.to_path_buf()))
 }
 
 fn parent_or_current(path: &Path) -> PathBuf {
