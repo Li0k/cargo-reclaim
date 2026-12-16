@@ -203,6 +203,7 @@ pub struct PlanTotals {
     pub total_bytes: u64,
     pub preserved_count: usize,
     pub delete_candidate_count: usize,
+    pub delete_candidate_bytes: u64,
     pub skipped_path_count: usize,
 }
 
@@ -222,7 +223,12 @@ impl PlanTotals {
             totals.total_bytes = totals.total_bytes.saturating_add(entry.snapshot.size_bytes);
 
             match entry.action {
-                PlanAction::Delete => totals.delete_candidate_count += 1,
+                PlanAction::Delete => {
+                    totals.delete_candidate_count += 1;
+                    totals.delete_candidate_bytes = totals
+                        .delete_candidate_bytes
+                        .saturating_add(entry.snapshot.size_bytes);
+                }
                 PlanAction::Preserve
                 | PlanAction::SkipActive
                 | PlanAction::SkipLocked

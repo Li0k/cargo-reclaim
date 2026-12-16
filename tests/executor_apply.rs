@@ -123,6 +123,72 @@ fn apply_execution_deletes_revalidated_directory() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn apply_rejects_old_delete_entry_containing_a_saved_skip() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("apply_nested_skip")?;
+    let directory = temp.path.join("target/debug/build/sample");
+    let protected = directory.join("out/keep");
+    fs::create_dir_all(protected.parent().expect("protected parent"))?;
+    fs::write(&protected, b"protected")?;
+    let mut document = persisted_plan_for_directory(&directory, 9, false)?;
+    // Old plans could list a parent directory as a delete candidate even when
+    // their invocation specified an explicit skip beneath it.
+    document.body.invocation.inventory_options.skipped_paths = None;
+    document.body.invocation.scanner_options.skipped_paths = vec![protected.display().to_string()];
+    document.id = PlanId::from_body(&document.body)?;
+    let now = UNIX_EPOCH + Duration::from_secs(1_100);
+
+    let preview = validate_persisted_plan_for_apply(&document, now)?;
+    assert_eq!(preview.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+    assert!(
+        preview.entries[0]
+            .reason
+            .contains("overlaps configured skip path")
+    );
+    let applied = execute_persisted_plan_apply(&document, now)?;
+    assert_eq!(applied.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+    assert_eq!(applied.totals.applied_count, 0);
+    assert_eq!(fs::read(&protected)?, b"protected");
+    Ok(())
+}
+
+#[test]
+fn apply_requires_replanning_unknown_legacy_directory_exclusions() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("apply_legacy_missing_skips")?;
+    let directory = temp.path.join("target/debug/build/sample");
+    fs::create_dir_all(&directory)?;
+    let mut document = persisted_plan_for_directory(&directory, 0, false)?;
+    document.body.invocation.inventory_options.skipped_paths = None;
+    document.id = PlanId::from_body(&document.body)?;
+
+    let report = execute_persisted_plan_apply(&document, UNIX_EPOCH + Duration::from_secs(1_100))?;
+    assert_eq!(report.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+    assert!(
+        report.entries[0]
+            .reason
+            .contains("no inventory skip record")
+    );
+    assert!(directory.is_dir());
+    Ok(())
+}
+
+#[test]
+fn apply_requires_replanning_when_legacy_skip_is_relative() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("apply_relative_skip")?;
+    let directory = temp.path.join("target/debug/build/sample");
+    fs::create_dir_all(&directory)?;
+    let mut document = persisted_plan_for_directory(&directory, 0, false)?;
+    document.body.invocation.scanner_options.skipped_paths =
+        vec!["target/debug/build/sample/out/keep".into()];
+    document.id = PlanId::from_body(&document.body)?;
+
+    let report = execute_persisted_plan_apply(&document, UNIX_EPOCH + Duration::from_secs(1_100))?;
+    assert_eq!(report.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+    assert!(report.entries[0].reason.contains("rebuild the plan"));
+    assert!(directory.is_dir());
+    Ok(())
+}
+
+#[test]
 fn apply_execution_reports_measured_deleted_bytes_for_shallow_directory()
 -> Result<(), Box<dyn Error>> {
     let temp = TestTemp::new("apply_execute_dir_measured_bytes")?;
@@ -160,6 +226,40 @@ fn apply_execution_deletes_revalidated_whole_target() -> Result<(), Box<dyn Erro
     assert_eq!(report.entries[0].status, ApplyEntryStatus::Deleted);
     assert_eq!(report.totals.applied_count, 1);
     assert!(!target.exists());
+    Ok(())
+}
+
+#[test]
+fn apply_does_not_replay_legacy_classification_for_cargo_units() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("apply_new_cargo_layout")?;
+    write_manifest(&temp.path)?;
+    let target = temp.path.join("target");
+    let package = target.join("debug/build/sample");
+    let unit = package.join("0123456789abcdef");
+    fs::create_dir_all(unit.join("out"))?;
+    let output = unit.join("out/libsample.rlib");
+    fs::write(&output, b"cargo unit output")?;
+
+    let mut old_bucket = persisted_plan_for_directory(&package, 17, false)?;
+    old_bucket.body.plan.entries[0].artifact_class = "build_scripts".into();
+    old_bucket.id = PlanId::from_body(&old_bucket.body)?;
+    let old_whole = persisted_whole_target_plan_for_project(&target, temp.path.join("Cargo.toml"))?;
+    let mut selected_unknown = old_bucket.clone();
+    selected_unknown.body.plan.entries[0].artifact_class = "unknown".into();
+    selected_unknown.id = PlanId::from_body(&selected_unknown.body)?;
+    let now = UNIX_EPOCH + Duration::from_secs(1_100);
+    for saved in [old_bucket, old_whole, selected_unknown] {
+        let preview = validate_persisted_plan_for_apply(&saved, now)?;
+        assert_eq!(preview.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+        let report = execute_persisted_plan_apply(&saved, now)?;
+        assert_eq!(report.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+        assert!(
+            report.entries[0]
+                .reason
+                .contains("Cargo unit-based build layout")
+        );
+        assert_eq!(fs::read(&output)?, b"cargo unit output");
+    }
     Ok(())
 }
 

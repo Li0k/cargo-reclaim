@@ -1,6 +1,7 @@
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 
+use crate::cargo_layout::directory_preservation_reason;
 use crate::persistence::{
     PersistedPathSnapshot, PersistedPlanEntry, PersistedTimestamp, fingerprint_path,
 };
@@ -77,6 +78,13 @@ pub(super) fn delete_revalidated_entry(entry: ApplyEntryResult) -> ApplyEntryRes
 
 fn revalidate_entry_snapshot(entry: &PersistedPlanEntry) -> Result<(), String> {
     revalidate_snapshot(&entry.snapshot)?;
+
+    if entry.snapshot.path_kind == "directory"
+        && let Some(reason) =
+            directory_preservation_reason(Path::new(&entry.snapshot.path), &entry.artifact_class)
+    {
+        return Err(format!("skip_stale_plan: {reason}"));
+    }
 
     if entry.artifact_class == "whole_target" {
         revalidate_whole_target(entry)?;

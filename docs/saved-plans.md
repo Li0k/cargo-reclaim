@@ -80,3 +80,28 @@ instead of one entry per file. Each `active_skips` entry holds:
 Plans you save with `--save-plan` keep every entry, so `edit-plan` can select any entry the planner protected.
 
 Background audit plans live in `<state_dir>/plans/`. See [Scheduler](scheduler.md#state-retention) for retention.
+
+
+A configured `--skip` protects a matching candidate, its descendants, and
+any directory deletion that would remove the skipped path. Plan and apply
+check for aliases to the same filesystem location rather than relying only
+on the displayed spelling. This also protects an existing ancestor of a
+not-yet-created skip path. Apply checks exclusions again, including for plans
+produced by older versions. If an old plan did not record inventory exclusions, regenerate it
+before deleting any directory. Plans with old relative exclusions may also
+need to be regenerated when their deletion paths are absolute.
+
+The dry-run and `edit-plan` commands report inventoried logical bytes
+separately from estimated delete-candidate bytes. In JSON output,
+`total_bytes` keeps its original meaning; `delete_candidate_bytes` sums only
+entries currently marked for deletion. The estimate is derived without
+changing the saved plan format or replacing apply validation. Neither field
+promises an equal increase in free filesystem space.
+
+The unit-based Cargo build layout (default starting in Cargo 1.100) is not
+supported by this cleaner. A package directory with recognizable build units
+is preserved rather than treated as an old-style build-script directory.
+A whole target, cross-target profile, or build directory containing these
+units is also protected, even if selected explicitly by path or index.
+Apply rechecks the layout on disk so an edited plan or a plan from an older
+release cannot bypass this guard.

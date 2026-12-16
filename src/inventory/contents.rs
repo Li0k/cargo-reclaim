@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::classifier::classify_target_relative_path;
 use crate::error::{ReclaimError, ReclaimResult};
-use crate::model::{ArtifactClass, TargetEvidence};
+use crate::model::{ArtifactClass, PathKind, PathSnapshot, TargetEvidence};
 use crate::planner::{PlannerCandidate, TargetContext};
 
 use super::foundation::{
@@ -90,26 +90,32 @@ fn collect_child_candidates(
         Err(error) => return Err(inventory_read_error(&full_path, error)),
     };
 
-    if symlink_metadata.file_type().is_symlink() && !options.follow_symlinks {
+    let is_symlink = symlink_metadata.file_type().is_symlink();
+    if is_symlink && !options.follow_symlinks {
         return Ok(());
     }
 
-    let metadata = if symlink_metadata.file_type().is_symlink() {
+    let metadata = if is_symlink {
         fs::metadata(&full_path).map_err(|error| inventory_read_error(&full_path, error))?
     } else {
         symlink_metadata
     };
 
     let artifact_class = classify_target_relative_path(&child_path);
-    if !options.deep_target_scan && metadata.is_dir() && should_emit_shallow_candidate(&child_path)
-    {
-        candidates.push(planner_candidate_from_target_relative_path_with_context(
-            target_root,
-            child_path,
-            evidence.clone(),
-            target_context.clone(),
-            options,
-        )?);
+    if !is_symlink && metadata.is_file() {
+        // The traversal already statted this regular file. Reuse that snapshot
+        // instead of statting and classifying it again. Apply still revalidates
+        // paths and their snapshots against the filesystem.
+        let snapshot = PathSnapshot::with_details(
+            full_path,
+            metadata.len(),
+            PathKind::File,
+            metadata.modified().ok(),
+        )?;
+        candidates.push(
+            PlannerCandidate::new(snapshot, artifact_class, evidence.clone())
+                .with_target_context(target_context.clone()),
+        );
         return Ok(());
     }
 
@@ -169,13 +175,6 @@ fn collect_child_candidates(
     }
 
     Ok(())
-}
-
-fn should_emit_shallow_candidate(child_path: &Path) -> bool {
-    !matches!(
-        classify_target_relative_path(child_path),
-        ArtifactClass::Unknown | ArtifactClass::Deps
-    )
 }
 
 fn should_descend_shallow(child_path: &Path) -> bool {

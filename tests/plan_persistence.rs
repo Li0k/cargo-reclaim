@@ -67,7 +67,9 @@ fn persists_and_loads_plan_with_stable_id_and_timestamps() -> Result<(), Box<dyn
     );
     assert_eq!(
         loaded.body.invocation.scanner_options.skipped_paths,
-        ["skipped"]
+        [std::path::absolute("skipped")?
+            .to_string_lossy()
+            .into_owned()]
     );
     assert_eq!(
         loaded

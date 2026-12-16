@@ -99,6 +99,9 @@ pub(super) fn target_context_from_evidence(
 }
 
 pub(super) fn is_configured_skipped(path: &Path, options: &InventoryOptions) -> bool {
+    if options.skipped_paths.is_empty() {
+        return false;
+    }
     let normalized_path = lexically_normalize(path);
     options.skipped_paths.iter().any(|skipped| {
         let skipped = lexically_normalize(skipped);
