@@ -60,6 +60,8 @@ fn edit_plan_selects_exact_persisted_entry_path() -> Result<(), Box<dyn Error>> 
     assert_eq!(stdout["selected_count"], 1);
     assert_eq!(stdout["deselected_count"], 0);
     assert_eq!(stdout["totals"]["delete_candidate_count"], 1);
+    assert_eq!(stdout["totals"]["total_bytes"], 3);
+    assert_eq!(stdout["totals"]["delete_candidate_bytes"], 3);
 
     let after = plan_json(&plan_path)?;
     assert_ne!(after["id"].as_str().expect("plan id"), original_id);
@@ -108,6 +110,18 @@ fn edit_plan_deselects_without_deleting_on_apply_validation() -> Result<(), Box<
     let stdout = String::from_utf8(edit_output.stdout)?;
     assert!(stdout.contains("cargo-reclaim edit-plan"));
     assert!(stdout.contains("deselected: 1"));
+    assert!(stdout.contains("inventoried bytes: 3"));
+    assert!(stdout.contains("estimated delete candidate bytes: 0"));
+    let list = Command::new(env!("CARGO_BIN_EXE_cargo-reclaim"))
+        .args(["edit-plan", "--plan"])
+        .arg(&plan_path)
+        .args(["--list", "--json"])
+        .output()?;
+    assert!(list.status.success());
+    let list: Value = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(list["totals"]["total_bytes"], 3);
+    assert_eq!(list["totals"]["delete_candidate_count"], 0);
+    assert_eq!(list["totals"]["delete_candidate_bytes"], 0);
 
     let after = plan_json(&plan_path)?;
     assert_eq!(after["plan"]["entries"][0]["action"], "preserve");
@@ -814,7 +828,9 @@ fn edit_plan_list_json_preserves_order_and_fields() -> Result<(), Box<dyn Error>
     assert_eq!(stdout["command"], "edit-plan list");
     assert_eq!(stdout["plan_path"], plan_path.display().to_string());
     assert_eq!(stdout["plan_id"], before_json["id"]);
-    assert_eq!(stdout["totals"], before_json["plan"]["totals"]);
+    let mut expected_totals = before_json["plan"]["totals"].clone();
+    expected_totals["delete_candidate_bytes"] = 3.into();
+    assert_eq!(stdout["totals"], expected_totals);
 
     let listed_entries = stdout["entries"].as_array().expect("listed entries");
     let persisted_entries = before_json["plan"]["entries"]

@@ -435,6 +435,7 @@ fn parse_plan_command(
         if !cli_keep_size {
             planner_options.keep_size_bytes = config.keep_size_bytes;
         }
+        planner_options.sweep_older_than = config.sweep_older_than;
         planner_options.target_size_goal_bytes = config.policy_thresholds.target_size_goal_bytes;
         planner_options.target_free_disk_bytes = config.background.target_free_disk_bytes;
         if !cli_keep_rustc_hashes {

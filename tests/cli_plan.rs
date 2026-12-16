@@ -30,12 +30,378 @@ fn plan_command_prints_dry_run_summary_and_entries() -> Result<(), Box<dyn Error
     assert!(stdout.contains("dry-run only; no files were deleted or modified"));
     assert!(stdout.contains("policy: balanced"));
     assert!(stdout.contains("entries: 2"));
+    assert!(stdout.contains("inventoried bytes: 7"));
+    assert!(stdout.contains("estimated delete candidate bytes: 3"));
     assert!(stdout.contains("delete\tincremental\t"));
     assert!(stdout.contains("preserve\tdocs\t"));
     assert!(contains_path_fragment(&stdout, "target/debug/incremental"));
     assert!(contains_path_fragment(&stdout, "target/doc"));
     assert!(String::from_utf8(output.stderr)?.is_empty());
     Ok(())
+}
+
+#[test]
+fn plan_and_apply_preserve_a_directory_containing_a_skip() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("cli_plan_nested_skip")?;
+    write_manifest(temp.path())?;
+    let protected = temp.path().join("target/debug/build/sample/out/keep");
+    let sibling = temp.path().join("target/debug/build/sample-sibling");
+    fs::create_dir_all(protected.parent().expect("protected parent"))?;
+    fs::create_dir_all(&sibling)?;
+    fs::write(&protected, b"protected")?;
+    fs::write(sibling.join("rebuilt"), b"abc")?;
+    let plan_path = temp.path().join("plan.json");
+
+    let plan = common::cargo_reclaim_command(temp.path())
+        .current_dir(temp.path())
+        .args([
+            "plan",
+            "--skip",
+            "target/debug/build/sample/out/keep",
+            "--save-plan",
+        ])
+        .arg(&plan_path)
+        .arg(".")
+        .output()?;
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let stdout = String::from_utf8(plan.stdout)?;
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("preserve\tbuild_scripts\t")
+                && contains_path_fragment(line, "debug/build/sample\t")
+                && line.contains("overlaps configured skip path")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("delete\tbuild_scripts\t")
+                && contains_path_fragment(line, "debug/build/sample-sibling\t"))
+    );
+
+    let output = common::cargo_reclaim_command(temp.path())
+        .current_dir(temp.path())
+        .args(["apply", "--plan"])
+        .arg(&plan_path)
+        .args(["--yes", "--json"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&protected)?, b"protected");
+    assert!(!sibling.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_and_edited_saved_apply_protect_skips_through_an_alias() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("cli_skip_alias")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    let package = target.join("debug/build/sample");
+    let protected = package.join("out/keep");
+    let sibling = package.with_file_name("sample-sibling");
+    fs::create_dir_all(protected.parent().unwrap())?;
+    fs::create_dir_all(&sibling)?;
+    fs::write(&protected, b"protected")?;
+    fs::write(sibling.join("rebuilt"), b"old script")?;
+    let link = temp.path().join("alias");
+    std::os::unix::fs::symlink(&target, &link)?;
+    let alias = link.join("debug/build/sample/out/keep");
+    assert_eq!(alias.canonicalize()?, protected);
+
+    let plan_path = temp.path().join("alias.json");
+    let plan = command_json(
+        temp.path(),
+        &[
+            "plan",
+            temp.path().to_str().unwrap(),
+            "--skip",
+            alias.to_str().unwrap(),
+            "--save-plan",
+            plan_path.to_str().unwrap(),
+        ],
+    )?;
+    let row = entry_at(&plan, &package);
+    assert_eq!(row["action"], "preserve");
+    assert!(
+        row["policy_reason"]
+            .as_str()
+            .unwrap()
+            .contains("overlaps configured skip")
+    );
+    assert_eq!(entry_at(&plan, &sibling)["action"], "delete");
+
+    let save = plan_path.to_str().unwrap();
+    command_json(
+        temp.path(),
+        &[
+            "edit-plan",
+            "--plan",
+            save,
+            "--select",
+            package.to_str().unwrap(),
+        ],
+    )?;
+    let dry = command_json(temp.path(), &["apply", "--plan", save])?;
+    assert_eq!(entry_at(&dry, &package)["status"], "skip_stale_plan");
+    assert_eq!(entry_at(&dry, &sibling)["status"], "would_delete");
+    let applied = command_json(temp.path(), &["apply", "--plan", save, "--yes"])?;
+    assert_eq!(entry_at(&applied, &package)["status"], "skip_stale_plan");
+    assert_eq!(entry_at(&applied, &sibling)["status"], "deleted");
+    assert_eq!(fs::read(protected)?, b"protected");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn case_aliases_match_missing_exclusion_ancestors_and_existing_files() -> Result<(), Box<dyn Error>>
+{
+    let temp = TestTemp::new("cli_skip_case")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    let package = target.join("debug/build/sample");
+    let existing = package.join("existing");
+    let file = target.join("debug/deps/libdemo-0123456789abcdef.rlib");
+    fs::create_dir_all(&package)?;
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&existing, b"keep if package is protected")?;
+    fs::write(&file, b"keep if alias is to this file")?;
+
+    let upper_package = package.with_file_name("SAMPLE");
+    let upper_file = file.with_file_name("LIBDEMO-0123456789ABCDEF.RLIB");
+    let aliases = upper_package.is_dir();
+    assert_eq!(aliases, upper_file.is_file());
+    let missing = upper_package.join("not-created/out/keep");
+    assert!(!missing.exists());
+
+    let saved = temp.path().join("case.json");
+    let save = saved.to_str().unwrap();
+    let plan = command_json(
+        temp.path(),
+        &[
+            "plan",
+            temp.path().to_str().unwrap(),
+            "--skip",
+            missing.to_str().unwrap(),
+            "--skip",
+            upper_file.to_str().unwrap(),
+            "--save-plan",
+            save,
+        ],
+    )?;
+    let action = if aliases { "preserve" } else { "delete" };
+    assert_eq!(entry_at(&plan, &package)["action"], action);
+    assert_eq!(entry_at(&plan, &file)["action"], action);
+    command_json(
+        temp.path(),
+        &[
+            "edit-plan",
+            "--plan",
+            save,
+            "--select",
+            package.to_str().unwrap(),
+            file.to_str().unwrap(),
+        ],
+    )?;
+    let dry = command_json(temp.path(), &["apply", "--plan", save])?;
+    let status = if aliases {
+        "skip_stale_plan"
+    } else {
+        "would_delete"
+    };
+    assert_eq!(entry_at(&dry, &package)["status"], status);
+    assert_eq!(entry_at(&dry, &file)["status"], status);
+    assert!(existing.exists());
+    assert!(file.exists());
+    Ok(())
+}
+
+#[test]
+fn mixed_cargo_layout_keeps_new_units_and_reclaims_legacy_build_outputs()
+-> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("cli_mixed_cargo_layout")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    let unit = target.join("debug/build/sample/0123456789abcdef");
+    fs::create_dir_all(unit.join("fingerprint"))?;
+    fs::create_dir_all(unit.join("out"))?;
+    let library = unit.join("out/libsample.rlib");
+    fs::write(&library, b"new output")?;
+    let legacy = target.join("debug/build/sample-fedcba9876543210");
+    fs::create_dir_all(legacy.join("out"))?;
+    fs::write(legacy.join("out/source"), b"old script output")?;
+    let plan_path = temp.path().join("mixed.json");
+    let output = common::cargo_reclaim_command(temp.path())
+        .args(["plan", "--save-plan"])
+        .arg(&plan_path)
+        .arg(temp.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("preserve\tunknown\t")
+                && contains_path_fragment(line, "debug/build/sample\t")
+                && line.contains("Cargo unit-based build layout"))
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("delete\tbuild_scripts\t")
+                && contains_path_fragment(line, "debug/build/sample-fedcba9876543210\t"))
+    );
+
+    let output = common::cargo_reclaim_command(temp.path())
+        .args(["apply", "--plan"])
+        .arg(&plan_path)
+        .args(["--yes", "--json"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&library)?, b"new output");
+    assert!(!legacy.exists());
+    Ok(())
+}
+
+#[test]
+fn json_reports_unsupported_layout_for_an_entire_cross_target() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("cli_cross_new_layout")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    // A build script run unit is a v2 marker too, even without rustc output.
+    fs::create_dir_all(
+        target.join("aarch64-apple-darwin/ci-release/build/sample/0123456789abcdef/run"),
+    )?;
+    let output = common::cargo_reclaim_command(temp.path())
+        .args([
+            "plan",
+            "--policy",
+            "aggressive",
+            "--whole-target",
+            "delete",
+            "--json",
+        ])
+        .arg(temp.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(doc["totals"]["delete_candidate_count"], 0);
+    assert_eq!(doc["entries"][0]["action"], "preserve");
+    assert_eq!(doc["entries"][0]["artifact_class"], "whole_target");
+    assert_eq!(
+        doc["entries"][0]["policy_reason"],
+        "Cargo unit-based build layout is not supported for cleanup"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_cross_target_profile_selection_cannot_bypass_unit_layout_guard()
+-> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("cli_cross_profile_apply")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    let profile = target.join("aarch64-apple-darwin/debug");
+    let output = profile.join("build/sample/0123456789abcdef/out/libsample.rlib");
+    let sibling = target.join("debug/build/sample-fedcba9876543210/out/rebuilt");
+    let skip = target.join("debug/deps/libprotected-0123456789abcdef.rlib");
+    for file in [&output, &sibling, &skip] {
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, b"contents")?;
+    }
+    let saved = temp.path().join("layout.json");
+    let save = saved.to_str().unwrap();
+    let plan = command_json(
+        temp.path(),
+        &[
+            "plan",
+            temp.path().to_str().unwrap(),
+            "--skip",
+            skip.to_str().unwrap(),
+            "--save-plan",
+            save,
+        ],
+    )?;
+    let row = entry_at(&plan, &profile);
+    assert_eq!(row["action"], "preserve");
+    assert_eq!(row["artifact_class"], "unknown");
+    assert!(
+        row["policy_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Cargo unit-based build layout")
+    );
+
+    command_json(
+        temp.path(),
+        &[
+            "edit-plan",
+            "--plan",
+            save,
+            "--select",
+            profile.to_str().unwrap(),
+        ],
+    )?;
+    let dry = command_json(temp.path(), &["apply", "--plan", save])?;
+    let row = entry_at(&dry, &profile);
+    assert_eq!(row["status"], "skip_stale_plan");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Cargo unit-based build layout")
+    );
+
+    let applied = command_json(temp.path(), &["apply", "--plan", save, "--yes"])?;
+    assert_eq!(entry_at(&applied, &profile)["status"], "skip_stale_plan");
+    assert_eq!(fs::read(output)?, b"contents");
+    assert_eq!(fs::read(skip)?, b"contents");
+    assert!(!sibling.exists());
+    Ok(())
+}
+
+fn command_json(root: &Path, args: &[&str]) -> Result<Value, Box<dyn Error>> {
+    let output = common::cargo_reclaim_command(root)
+        .args(args)
+        .arg("--json")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn entry_at<'a>(document: &'a Value, path: &Path) -> &'a Value {
+    let spelling = path.to_str().unwrap();
+    document["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == spelling || row["snapshot"]["path"] == spelling)
+        .unwrap_or_else(|| panic!("no entry for {spelling} in {document}"))
 }
 
 #[test]
@@ -171,6 +537,8 @@ fn plan_json_outputs_single_dry_run_document() -> Result<(), Box<dyn Error>> {
     assert_eq!(document["totals"]["entry_count"], 2);
     assert_eq!(document["totals"]["delete_candidate_count"], 1);
     assert_eq!(document["totals"]["preserved_count"], 1);
+    assert_eq!(document["totals"]["total_bytes"], 7);
+    assert_eq!(document["totals"]["delete_candidate_bytes"], 3);
 
     let entries = document["entries"].as_array().expect("entries array");
     let incremental = entries
@@ -620,6 +988,60 @@ mode = "observe"
         config_path.display().to_string()
     );
     assert_eq!(persisted["invocation"]["config_version"], 1);
+    Ok(())
+}
+
+#[test]
+fn foreground_sweep_uses_configured_age_and_saves_its_provenance() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("cli_configured_sweep_age")?;
+    write_manifest(temp.path())?;
+    let profile = temp.path().join("target/debug");
+    fs::create_dir_all(&profile)?;
+    let now = SystemTime::now();
+    let recent = profile.join("too_young");
+    let old = profile.join("old_enough");
+    for (file, days) in [(&recent, 7), (&old, 21)] {
+        fs::write(file, b"binary")?;
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(now - std::time::Duration::from_secs(days * 86400))?;
+    }
+    let before = command_json(
+        temp.path(),
+        &["plan", temp.path().to_str().unwrap(), "--policy", "sweep"],
+    )?;
+    assert_eq!(entry_at(&before, &recent)["action"], "delete");
+    assert_eq!(entry_at(&before, &old)["action"], "delete");
+
+    let config = temp.path().join("reclaim.toml");
+    fs::write(
+        &config,
+        "version = 1\n[policy]\nmode = \"sweep\"\n[planner]\nsweep_older_than = \"14d\"\n",
+    )?;
+    let saved = temp.path().join("sweep-plan.json");
+    let plan = command_json(
+        temp.path(),
+        &[
+            "plan",
+            temp.path().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--save-plan",
+            saved.to_str().unwrap(),
+        ],
+    )?;
+    assert_eq!(entry_at(&plan, &recent)["action"], "preserve");
+    assert_eq!(entry_at(&plan, &old)["action"], "delete");
+    let document = cargo_reclaim::load_plan_from_path(&saved)?;
+    assert_eq!(
+        document
+            .body
+            .invocation
+            .planner_options
+            .sweep_older_than_seconds,
+        Some(14 * 86400)
+    );
     Ok(())
 }
 

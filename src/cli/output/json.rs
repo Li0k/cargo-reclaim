@@ -75,6 +75,7 @@ struct JsonTotals {
     total_bytes: u64,
     preserved_count: usize,
     delete_candidate_count: usize,
+    delete_candidate_bytes: u64,
     skipped_path_count: usize,
 }
 
@@ -85,6 +86,7 @@ impl JsonTotals {
             total_bytes: totals.total_bytes,
             preserved_count: totals.preserved_count,
             delete_candidate_count: totals.delete_candidate_count,
+            delete_candidate_bytes: totals.delete_candidate_bytes,
             skipped_path_count: totals.skipped_path_count,
         }
     }

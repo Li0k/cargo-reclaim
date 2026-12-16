@@ -190,6 +190,7 @@ pub fn edit_persisted_plan(
 
     document.body.plan.totals = totals_from_entries(
         &document.body.plan.entries,
+        &document.body.plan.active_skips,
         document.body.plan.skipped_paths.len(),
     );
     document.body.interactive_selection_modified = true;
@@ -352,6 +353,7 @@ fn apply_paths(
 
 fn totals_from_entries(
     entries: &[PersistedPlanEntry],
+    active_skips: &[crate::persistence::PersistedActiveSkip],
     skipped_path_count: usize,
 ) -> PersistedPlanTotals {
     let mut totals = PersistedPlanTotals {
@@ -369,6 +371,12 @@ fn totals_from_entries(
         } else {
             totals.preserved_count += 1;
         }
+    }
+
+    for group in active_skips {
+        totals.entry_count = totals.entry_count.saturating_add(group.entry_count);
+        totals.preserved_count = totals.preserved_count.saturating_add(group.entry_count);
+        totals.total_bytes = totals.total_bytes.saturating_add(group.total_bytes);
     }
 
     totals
@@ -473,6 +481,36 @@ mod tests {
         assert_eq!(deselected.action, "preserve");
         assert!(!deselected.requires_confirmation);
         assert_eq!(deselected.policy_reason, DESELECT_REASON);
+        Ok(())
+    }
+
+    #[test]
+    fn editing_keeps_inventoried_bytes_from_compact_active_groups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let created_at = UNIX_EPOCH + Duration::from_secs(100);
+        let mut document = document(created_at, created_at + Duration::from_secs(60))?;
+        let plan = &mut document.body.plan;
+        plan.active_skips
+            .push(crate::persistence::PersistedActiveSkip {
+                target: "/active/target".into(),
+                entry_count: 2,
+                total_bytes: 11,
+                reasons: Vec::new(),
+            });
+        plan.totals.entry_count += 2;
+        plan.totals.preserved_count += 2;
+        plan.totals.total_bytes += 11;
+        document.id = PlanId::from_body(&document.body)?;
+
+        let report = edit_persisted_plan(
+            &mut document,
+            &PlanEditRequest::new(Vec::new(), vec!["target/doc".into()])?,
+            created_at,
+        )?;
+        assert_eq!(report.totals.entry_count, 4);
+        assert_eq!(report.totals.preserved_count, 4);
+        assert_eq!(report.totals.total_bytes, 18);
+        assert_eq!(document.body.plan.delete_candidate_bytes(), 0);
         Ok(())
     }
 
@@ -826,6 +864,7 @@ mod tests {
                     skipped_paths: Vec::new(),
                 },
                 inventory_options: PersistedInventoryOptions {
+                    skipped_paths: None,
                     follow_symlinks: false,
                     deep_target_scan: false,
                     deep_directory_measurement: false,

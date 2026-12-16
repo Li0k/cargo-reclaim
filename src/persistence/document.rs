@@ -108,7 +108,11 @@ impl PersistedScannerOptions {
             allow_name_only_targets: options.allow_name_only_targets,
             cross_filesystems: options.cross_filesystems,
             ignored_paths: options.ignored_paths.iter().map(path_string).collect(),
-            skipped_paths: options.skipped_paths.iter().map(path_string).collect(),
+            skipped_paths: options
+                .skipped_paths
+                .iter()
+                .map(|path| persisted_skip_path(path))
+                .collect(),
         }
     }
 }
@@ -120,6 +124,9 @@ pub struct PersistedInventoryOptions {
     pub deep_target_scan: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_directory_measurement: bool,
+    // None means the plan predates persisting inventory-only exclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_paths: Option<Vec<String>>,
 }
 
 impl PersistedInventoryOptions {
@@ -128,13 +135,32 @@ impl PersistedInventoryOptions {
             follow_symlinks: options.follow_symlinks,
             deep_target_scan: options.deep_target_scan,
             deep_directory_measurement: options.deep_directory_measurement,
+            skipped_paths: Some(
+                options
+                    .skipped_paths
+                    .iter()
+                    .map(|path| persisted_skip_path(path))
+                    .collect(),
+            ),
         }
     }
+}
+
+// Anchor a new plan's exclusions to its creation cwd, not the future
+// apply cwd. An unresolvable/non-UTF-8 exclusion must not become an unprotected
+// path on round trip: the deliberately relative marker fails closed at apply.
+fn persisted_skip_path(path: &Path) -> String {
+    std::path::absolute(path)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| ".".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PersistedPlannerOptions {
     pub recent_write_keep_window_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_older_than_seconds: Option<u64>,
     pub keep_size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_size_goal_bytes: Option<u64>,
@@ -158,6 +184,7 @@ impl PersistedPlannerOptions {
             recent_write_keep_window_seconds: options
                 .recent_write_keep_window
                 .map(|duration| duration.as_secs()),
+            sweep_older_than_seconds: options.sweep_older_than.map(|duration| duration.as_secs()),
             keep_size_bytes: options.keep_size_bytes,
             target_size_goal_bytes: options.target_size_goal_bytes,
             target_free_disk_bytes: options.target_free_disk_bytes,
@@ -213,6 +240,17 @@ pub struct PersistedPlanSnapshot {
 }
 
 impl PersistedPlanSnapshot {
+    /// Logical bytes currently selected for deletion. Derived from entries
+    /// rather than stored so older saved plan IDs remain valid.
+    pub fn delete_candidate_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|entry| entry.action == "delete")
+            .fold(0u64, |bytes, entry| {
+                bytes.saturating_add(entry.snapshot.size_bytes)
+            })
+    }
+
     fn from_plan(plan: &Plan, summarize_active_skips: bool) -> PlanPersistenceResult<Self> {
         let (entries, active_skips) = if summarize_active_skips {
             collapse_active_skips(&plan.entries)?

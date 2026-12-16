@@ -9,17 +9,26 @@ use crate::error::{ReclaimError, ReclaimResult};
 use crate::model::{ArtifactClass, TargetEvidence};
 use crate::planner::{PlannerCandidate, TargetContext};
 
-use super::foundation::{InventoryOptions, is_configured_skipped};
+use super::foundation::{InventoryOptions, inventory_read_error, is_configured_skipped};
 use super::snapshot_target_relative_path;
 
-pub(crate) fn append_stale_incremental_candidates(
+pub(super) fn append_stale_incremental_candidates(
     target_root: &Path,
     evidence: &TargetEvidence,
     target_context: &TargetContext,
     options: &InventoryOptions,
     candidates: &mut Vec<PlannerCandidate>,
+    incremental_dirs: Vec<PathBuf>,
 ) -> ReclaimResult<()> {
-    let stale_paths = collect_stale_incremental_paths(target_root, options)?;
+    let mut stale_paths = Vec::new();
+    for incremental_dir in incremental_dirs {
+        stale_paths.extend(stale_session_paths_from_incremental_dir(
+            target_root,
+            &incremental_dir,
+            options,
+        )?);
+    }
+    stale_paths.sort();
     if stale_paths.is_empty() {
         return Ok(());
     }
@@ -56,90 +65,6 @@ pub(crate) fn append_stale_incremental_candidates(
                 .with_target_context(target_context.clone());
         existing_paths.insert(candidate.snapshot.path.clone());
         candidates.push(candidate);
-    }
-
-    Ok(())
-}
-
-fn collect_stale_incremental_paths(
-    target_root: &Path,
-    options: &InventoryOptions,
-) -> ReclaimResult<Vec<PathBuf>> {
-    let mut incremental_dirs = Vec::new();
-    let mut visited_dirs = HashSet::new();
-    collect_incremental_dirs(
-        target_root,
-        PathBuf::new(),
-        options,
-        &mut visited_dirs,
-        &mut incremental_dirs,
-    )?;
-
-    let mut stale_paths = Vec::new();
-    for incremental_dir in incremental_dirs {
-        stale_paths.extend(stale_session_paths_from_incremental_dir(
-            target_root,
-            &incremental_dir,
-            options,
-        )?);
-    }
-    stale_paths.sort();
-    Ok(stale_paths)
-}
-
-fn collect_incremental_dirs(
-    target_root: &Path,
-    child_path: PathBuf,
-    options: &InventoryOptions,
-    visited_dirs: &mut HashSet<PathBuf>,
-    incremental_dirs: &mut Vec<PathBuf>,
-) -> ReclaimResult<()> {
-    let full_path = target_root.join(&child_path);
-    if is_configured_skipped(&full_path, options) {
-        return Ok(());
-    }
-
-    let symlink_metadata = match fs::symlink_metadata(&full_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(inventory_read_error(&full_path, error)),
-    };
-    if symlink_metadata.file_type().is_symlink() && !options.follow_symlinks {
-        return Ok(());
-    }
-
-    let metadata = if symlink_metadata.file_type().is_symlink() {
-        fs::metadata(&full_path).map_err(|error| inventory_read_error(&full_path, error))?
-    } else {
-        symlink_metadata
-    };
-
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-
-    if is_incremental_dir_path(&child_path) {
-        incremental_dirs.push(child_path);
-        return Ok(());
-    }
-
-    let canonical_path =
-        fs::canonicalize(&full_path).map_err(|error| inventory_read_error(&full_path, error))?;
-    if !visited_dirs.insert(canonical_path) {
-        return Ok(());
-    }
-
-    for child in sorted_children(&full_path)? {
-        let Some(file_name) = child.file_name() else {
-            continue;
-        };
-        collect_incremental_dirs(
-            target_root,
-            child_path.join(file_name),
-            options,
-            visited_dirs,
-            incremental_dirs,
-        )?;
     }
 
     Ok(())
@@ -367,42 +292,10 @@ fn is_directory(path: &Path, options: &InventoryOptions) -> ReclaimResult<bool> 
     Ok(directory_modified(path, options)?.is_some())
 }
 
-fn is_incremental_dir_path(path: &Path) -> bool {
-    let components = normal_components(path);
-    match components.as_slice() {
-        [profile, incremental] => is_profile_root(profile) && *incremental == "incremental",
-        [triple, profile, incremental] => {
-            is_target_triple(triple) && is_profile_root(profile) && *incremental == "incremental"
-        }
-        _ => false,
-    }
-}
-
 fn unit_family(unit_name: &str) -> Option<&str> {
     let (family, hash) = unit_name.rsplit_once('-')?;
     (!family.is_empty() && hash.len() >= 4 && hash.bytes().all(|byte| byte.is_ascii_alphanumeric()))
         .then_some(family)
-}
-
-fn normal_components(path: &Path) -> Vec<&OsStr> {
-    path.components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(component) => Some(component),
-            _ => None,
-        })
-        .collect()
-}
-
-fn is_profile_root(component: &OsStr) -> bool {
-    component
-        .to_str()
-        .is_some_and(|component| !component.is_empty() && !component.contains('.'))
-}
-
-fn is_target_triple(component: &OsStr) -> bool {
-    component
-        .to_str()
-        .is_some_and(|component| component.matches('-').count() >= 2)
 }
 
 fn sorted_children(path: &Path) -> ReclaimResult<Vec<PathBuf>> {
@@ -416,17 +309,4 @@ fn sorted_children(path: &Path) -> ReclaimResult<Vec<PathBuf>> {
 
     children.sort();
     Ok(children)
-}
-
-fn inventory_read_error(path: &Path, error: io::Error) -> ReclaimError {
-    if error.kind() == io::ErrorKind::NotFound {
-        ReclaimError::MissingInventoryPath {
-            path: path.to_path_buf(),
-        }
-    } else {
-        ReclaimError::InventoryRead {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        }
-    }
 }

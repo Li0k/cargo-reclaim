@@ -3,14 +3,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::active_process::{ActiveObservationProvider, ActiveObservationScope};
+use crate::cargo_layout::planned_directory_protection;
 use crate::error::{ReclaimError, ReclaimResult};
+use crate::inventory::append_discovered_candidates;
 use crate::inventory::snapshot_path;
 use crate::inventory::{InventoryOptions, planner_candidates_from_target_root_with_context};
-use crate::inventory::{
-    append_fingerprint_group_candidates, append_stale_deps_candidates,
-    append_stale_incremental_candidates,
-};
-use crate::model::{ArtifactClass, Plan, PlanInput, PlanSkip, PlanSkipReason};
+use crate::model::{ArtifactClass, PathKind, Plan, PlanEntry, PlanInput, PlanSkip, PlanSkipReason};
+use crate::path_safety::ProtectedPaths;
 use crate::planner::{
     ActiveObservation, PlannerCandidate, PlannerOptions, TargetContext, WholeTargetMode,
     build_plan_with_active_observation,
@@ -273,6 +272,17 @@ fn build_plan_from_scan_items_with_active_observation_impl(
     let mut candidates = Vec::new();
     let mut skipped_paths = Vec::new();
     let scanner_skipped_paths = &scanner_options.skipped_paths;
+    let protected_paths = ProtectedPaths::new(
+        scanner_skipped_paths
+            .iter()
+            .chain(&inventory_options.skipped_paths)
+            .map(PathBuf::as_path),
+    )
+    .map_err(|error| ReclaimError::InventoryRead {
+        path: PathBuf::from("."),
+        message: format!("cannot resolve configured skips: {error}"),
+    })?;
+    let mut protected_entries = Vec::new();
 
     for item in items {
         let target_candidate = match item {
@@ -308,7 +318,7 @@ fn build_plan_from_scan_items_with_active_observation_impl(
             .extend(scanner_skipped_paths.iter().cloned());
 
         if planner_options.whole_target_mode == WholeTargetMode::Off
-            || has_skipped_descendant(&target_candidate.path, &inventory_options)
+            || configured_skip(&protected_paths, &target_candidate.path)?.is_some()
         {
             let mut target_candidates = match planner_candidates_from_target_root_with_context(
                 &target_candidate.path,
@@ -324,43 +334,12 @@ fn build_plan_from_scan_items_with_active_observation_impl(
                     return Err(error);
                 }
             };
-            match append_fingerprint_group_candidates(
+            match append_discovered_candidates(
                 &target_candidate.path,
                 &evidence,
                 &target_context,
                 &inventory_options,
                 &planner_options.keep_rustc_hashes,
-                &mut target_candidates,
-            ) {
-                Ok(()) => {}
-                Err(error) => {
-                    if push_vanished_inventory_skip(&error, &mut skipped_paths)? {
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
-            match append_stale_deps_candidates(
-                &target_candidate.path,
-                &evidence,
-                &target_context,
-                &inventory_options,
-                &planner_options.keep_rustc_hashes,
-                &mut target_candidates,
-            ) {
-                Ok(()) => {}
-                Err(error) => {
-                    if push_vanished_inventory_skip(&error, &mut skipped_paths)? {
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
-            match append_stale_incremental_candidates(
-                &target_candidate.path,
-                &evidence,
-                &target_context,
-                &inventory_options,
                 &mut target_candidates,
             ) {
                 Ok(()) => {}
@@ -386,7 +365,31 @@ fn build_plan_from_scan_items_with_active_observation_impl(
             for candidate in &mut target_candidates {
                 candidate.target_newest_modified = target_newest_modified;
             }
-            candidates.extend(target_candidates);
+            for candidate in target_candidates {
+                if let Some(excluded) = configured_skip(&protected_paths, &candidate.snapshot.path)?
+                {
+                    protected_entries.push(PlanEntry::preserved(
+                        candidate.snapshot,
+                        candidate.artifact_class,
+                        candidate.evidence,
+                        format!("overlaps configured skip path {}", excluded.display()),
+                    )?);
+                } else if candidate.snapshot.path_kind == PathKind::Directory
+                    && let Some((artifact_class, reason)) = planned_directory_protection(
+                        &candidate.snapshot.path,
+                        candidate.artifact_class,
+                    )
+                {
+                    protected_entries.push(PlanEntry::preserved(
+                        candidate.snapshot,
+                        artifact_class,
+                        candidate.evidence,
+                        reason,
+                    )?);
+                } else {
+                    candidates.push(candidate);
+                }
+            }
         } else {
             let snapshot = match snapshot_path(&target_candidate.path, &inventory_options) {
                 Ok(snapshot) => snapshot,
@@ -397,10 +400,21 @@ fn build_plan_from_scan_items_with_active_observation_impl(
                     return Err(error);
                 }
             };
-            candidates.push(
-                PlannerCandidate::new(snapshot, ArtifactClass::WholeTarget, evidence)
-                    .with_target_context(target_context),
-            );
+            if let Some((_, reason)) =
+                planned_directory_protection(&snapshot.path, ArtifactClass::WholeTarget)
+            {
+                protected_entries.push(PlanEntry::preserved(
+                    snapshot,
+                    ArtifactClass::WholeTarget,
+                    evidence,
+                    reason,
+                )?);
+            } else {
+                candidates.push(
+                    PlannerCandidate::new(snapshot, ArtifactClass::WholeTarget, evidence)
+                        .with_target_context(target_context),
+                );
+            }
         }
     }
 
@@ -414,7 +428,7 @@ fn build_plan_from_scan_items_with_active_observation_impl(
     )?;
     Ok(Plan::with_skipped_paths(
         plan.input,
-        plan.entries,
+        plan.entries.into_iter().chain(protected_entries).collect(),
         skipped_paths,
     ))
 }
@@ -455,26 +469,14 @@ fn plan_skip_from_scan_skip(skip: ScanSkip) -> ReclaimResult<PlanSkip> {
     PlanSkip::new(skip.path, reason, message)
 }
 
-fn has_skipped_descendant(target_root: &Path, inventory_options: &InventoryOptions) -> bool {
-    let target_root = lexically_normalize(target_root);
-    inventory_options.skipped_paths.iter().any(|skipped| {
-        let skipped = lexically_normalize(skipped);
-        skipped != target_root && skipped.starts_with(&target_root)
-    })
-}
-
-fn lexically_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-
-    normalized
+fn configured_skip<'a>(
+    protected_paths: &'a ProtectedPaths,
+    path: &Path,
+) -> ReclaimResult<Option<&'a Path>> {
+    protected_paths
+        .overlapping(path)
+        .map_err(|error| ReclaimError::InventoryRead {
+            path: path.to_path_buf(),
+            message: format!("cannot recheck configured skips: {error}"),
+        })
 }

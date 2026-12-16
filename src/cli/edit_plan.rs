@@ -219,7 +219,7 @@ pub(super) fn run_edit_plan(
         EditPlanOperation::Edit(request) => {
             let report = edit_persisted_plan(&mut document, request, SystemTime::now())?;
             save_plan_to_path(&command.plan_path, &document)?;
-            write_edit_plan_report(output, command, &report)?;
+            write_edit_plan_report(output, command, &document, &report)?;
         }
         EditPlanOperation::Interactive => {
             ensure_plan_usable(&document, SystemTime::now())?;
@@ -239,7 +239,7 @@ pub(super) fn run_edit_plan(
             }
             let report = edit_persisted_plan(&mut document, &request, SystemTime::now())?;
             save_plan_to_path(&command.plan_path, &document)?;
-            write_edit_plan_report(output, command, &report)?;
+            write_edit_plan_report(output, command, &document, &report)?;
         }
         EditPlanOperation::List => {
             ensure_plan_usable(&document, SystemTime::now())?;
@@ -332,8 +332,10 @@ fn arg_text(arg: &OsString) -> Result<String, CliError> {
 fn write_edit_plan_report(
     output: &mut impl Write,
     command: &EditPlanCommand,
+    document: &PersistedPlan,
     report: &PlanEditReport,
 ) -> Result<(), CliError> {
+    let totals = JsonEditPlanTotals::from_plan(document);
     if command.output_format == OutputFormat::Json {
         let document = serde_json::json!({
             "command": "edit-plan",
@@ -341,12 +343,7 @@ fn write_edit_plan_report(
             "plan_id": report.plan_id.as_str(),
             "selected_count": report.selected_count,
             "deselected_count": report.deselected_count,
-            "totals": {
-                "entry_count": report.totals.entry_count,
-                "total_bytes": report.totals.total_bytes,
-                "preserved_count": report.totals.preserved_count,
-                "delete_candidate_count": report.totals.delete_candidate_count,
-            },
+            "totals": totals,
         });
         serde_json::to_writer(&mut *output, &document)?;
         writeln!(output)?;
@@ -357,18 +354,7 @@ fn write_edit_plan_report(
     writeln!(output, "plan id: {}", report.plan_id.as_str())?;
     writeln!(output, "selected: {}", report.selected_count)?;
     writeln!(output, "deselected: {}", report.deselected_count)?;
-    writeln!(output, "entries: {}", report.totals.entry_count)?;
-    writeln!(
-        output,
-        "delete candidates: {}",
-        report.totals.delete_candidate_count
-    )?;
-    writeln!(
-        output,
-        "preserved/unknown: {}",
-        report.totals.preserved_count
-    )?;
-    writeln!(output, "estimated bytes: {}", report.totals.total_bytes)?;
+    write_edit_plan_totals(output, &totals)?;
     Ok(())
 }
 
@@ -387,22 +373,7 @@ fn write_edit_plan_list(
     writeln!(output, "cargo-reclaim edit-plan list")?;
     writeln!(output, "read-only; no plan file was modified")?;
     writeln!(output, "plan id: {}", document.id.as_str())?;
-    writeln!(output, "entries: {}", document.body.plan.totals.entry_count)?;
-    writeln!(
-        output,
-        "delete candidates: {}",
-        document.body.plan.totals.delete_candidate_count
-    )?;
-    writeln!(
-        output,
-        "preserved/unknown: {}",
-        document.body.plan.totals.preserved_count
-    )?;
-    writeln!(
-        output,
-        "estimated bytes: {}",
-        document.body.plan.totals.total_bytes
-    )?;
+    write_edit_plan_totals(output, &JsonEditPlanTotals::from_plan(document))?;
 
     if document.body.plan.entries.is_empty() {
         return Ok(());
@@ -424,6 +395,22 @@ fn write_edit_plan_list(
     Ok(())
 }
 
+fn write_edit_plan_totals(output: &mut impl Write, totals: &JsonEditPlanTotals) -> io::Result<()> {
+    writeln!(output, "entries: {}", totals.entry_count)?;
+    writeln!(
+        output,
+        "delete candidates: {}",
+        totals.delete_candidate_count
+    )?;
+    writeln!(output, "preserved/unknown: {}", totals.preserved_count)?;
+    writeln!(output, "inventoried bytes: {}", totals.total_bytes)?;
+    writeln!(
+        output,
+        "estimated delete candidate bytes: {}",
+        totals.delete_candidate_bytes
+    )
+}
+
 #[derive(Serialize)]
 struct JsonEditPlanList {
     command: &'static str,
@@ -439,12 +426,7 @@ impl JsonEditPlanList {
             command: "edit-plan list",
             plan_path: command.plan_path.display().to_string(),
             plan_id: document.id.as_str().to_string(),
-            totals: JsonEditPlanTotals {
-                entry_count: document.body.plan.totals.entry_count,
-                total_bytes: document.body.plan.totals.total_bytes,
-                preserved_count: document.body.plan.totals.preserved_count,
-                delete_candidate_count: document.body.plan.totals.delete_candidate_count,
-            },
+            totals: JsonEditPlanTotals::from_plan(document),
             entries: document
                 .body
                 .plan
@@ -463,6 +445,20 @@ struct JsonEditPlanTotals {
     total_bytes: u64,
     preserved_count: usize,
     delete_candidate_count: usize,
+    delete_candidate_bytes: u64,
+}
+
+impl JsonEditPlanTotals {
+    fn from_plan(document: &PersistedPlan) -> Self {
+        let plan = &document.body.plan;
+        Self {
+            entry_count: plan.totals.entry_count,
+            total_bytes: plan.totals.total_bytes,
+            preserved_count: plan.totals.preserved_count,
+            delete_candidate_count: plan.totals.delete_candidate_count,
+            delete_candidate_bytes: plan.delete_candidate_bytes(),
+        }
+    }
 }
 
 #[derive(Serialize)]

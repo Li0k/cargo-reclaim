@@ -1,3 +1,4 @@
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::classifier::classify_target_relative_path;
@@ -99,6 +100,9 @@ pub(super) fn target_context_from_evidence(
 }
 
 pub(super) fn is_configured_skipped(path: &Path, options: &InventoryOptions) -> bool {
+    if options.skipped_paths.is_empty() {
+        return false;
+    }
     let normalized_path = lexically_normalize(path);
     options.skipped_paths.iter().any(|skipped| {
         let skipped = lexically_normalize(skipped);
@@ -120,4 +124,17 @@ pub(super) fn lexically_normalize(path: &Path) -> PathBuf {
     }
 
     normalized
+}
+
+pub(super) fn inventory_read_error(path: &Path, error: io::Error) -> ReclaimError {
+    if error.kind() == io::ErrorKind::NotFound {
+        ReclaimError::MissingInventoryPath {
+            path: path.to_path_buf(),
+        }
+    } else {
+        ReclaimError::InventoryRead {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        }
+    }
 }

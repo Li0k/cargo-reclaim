@@ -352,3 +352,25 @@ fn recursive_scan_preserves_non_cargo_cache_contents() -> Result<(), Box<dyn Err
     assert_eq!(fs::read_to_string(valuable)?, "user data");
     Ok(())
 }
+
+#[test]
+fn regular_file_ignores_still_have_a_receipt() -> Result<(), Box<dyn Error>> {
+    let _guard = test_lock()?;
+    let temp = TestTemp::new("ignored_file_receipt")?;
+    let ignored = temp.path().join("unrelated.log");
+    fs::write(&ignored, b"file")?;
+    let items = scan_roots(
+        [temp.path()],
+        &ScannerOptions {
+            ignored_paths: vec![ignored.clone()],
+            ..ScannerOptions::default()
+        },
+    )?;
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, ScanItem::Skipped(skip)
+        if skip.path == ignored && skip.reason == ScanSkipReason::ConfiguredIgnoredPath))
+    );
+    Ok(())
+}

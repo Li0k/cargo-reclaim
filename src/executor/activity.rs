@@ -43,6 +43,17 @@ impl ApplyActivity {
             ignored_paths: saved.ignored_paths.iter().map(PathBuf::from).collect(),
             skipped_paths: saved.skipped_paths.iter().map(PathBuf::from).collect(),
         };
+        options.skipped_paths.extend(
+            document
+                .body
+                .invocation
+                .inventory_options
+                .skipped_paths
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(PathBuf::from),
+        );
         let mut contexts = Vec::new();
         let mut error = None;
         for path in options

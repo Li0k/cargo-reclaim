@@ -153,7 +153,12 @@ pub(super) fn write_plan(
         plan.totals.delete_candidate_count
     )?;
     writeln!(output, "preserved/unknown: {}", plan.totals.preserved_count)?;
-    writeln!(output, "estimated bytes: {}", plan.totals.total_bytes)?;
+    writeln!(output, "inventoried bytes: {}", plan.totals.total_bytes)?;
+    writeln!(
+        output,
+        "estimated delete candidate bytes: {}",
+        plan.totals.delete_candidate_bytes
+    )?;
     writeln!(
         output,
         "skipped scan paths: {}",
