@@ -1,3 +1,4 @@
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::classifier::classify_target_relative_path;
@@ -123,4 +124,17 @@ pub(super) fn lexically_normalize(path: &Path) -> PathBuf {
     }
 
     normalized
+}
+
+pub(super) fn inventory_read_error(path: &Path, error: io::Error) -> ReclaimError {
+    if error.kind() == io::ErrorKind::NotFound {
+        ReclaimError::MissingInventoryPath {
+            path: path.to_path_buf(),
+        }
+    } else {
+        ReclaimError::InventoryRead {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        }
+    }
 }

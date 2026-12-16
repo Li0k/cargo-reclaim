@@ -188,7 +188,7 @@ fn scan_path(
         items,
     )?;
 
-    for child in sorted_children(path, items) {
+    for child in sorted_children(path, options, items) {
         scan_path(
             &child,
             options,
@@ -304,7 +304,11 @@ fn emit_target_candidate(
     Ok(())
 }
 
-fn sorted_children(path: &Path, items: &mut Vec<ScanItem>) -> Vec<PathBuf> {
+fn sorted_children(
+    path: &Path,
+    options: &ScannerOptions,
+    items: &mut Vec<ScanItem>,
+) -> Vec<PathBuf> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -316,6 +320,11 @@ fn sorted_children(path: &Path, items: &mut Vec<ScanItem>) -> Vec<PathBuf> {
     let mut children = Vec::new();
     for entry in entries {
         match entry {
+            // Only directories can contain projects. Explicit ignores still
+            // need a scan receipt even when the ignored path is a file.
+            Ok(entry)
+                if options.ignored_paths.is_empty()
+                    && entry.file_type().is_ok_and(|kind| kind.is_file()) => {}
             Ok(entry) => children.push(entry.path()),
             Err(error) => push_read_error(items, path, error),
         }

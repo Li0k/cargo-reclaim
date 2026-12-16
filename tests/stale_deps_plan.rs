@@ -587,3 +587,116 @@ impl Drop for TestTemp {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+#[test]
+fn discovery_finds_cross_profile_stale_outputs_without_promoting_deeper_lookalikes()
+-> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("discovery_profile_depth")?;
+    write_manifest(temp.path())?;
+    let cross = "aarch64-apple-darwin/custom";
+    let nested = "logs/some/custom";
+    for profile in [cross, nested] {
+        write_deps_file(temp.path(), profile, "foo-1111111111111111.d", b"old")?;
+        write_incremental_session(temp.path(), profile, "foo-1234", "s-old")?;
+    }
+    sleep_for_mtime_tick();
+    for profile in [cross, nested] {
+        write_deps_file(temp.path(), profile, "foo-2222222222222222.d", b"new")?;
+        write_incremental_session(temp.path(), profile, "foo-1234", "s-new")?;
+    }
+    let plan = build_plan_from_roots(
+        [temp.path()],
+        PolicyKind::Balanced,
+        &ScannerOptions::default(),
+        &InventoryOptions::default(),
+    )?;
+    let profile = temp.path().join("target").join(cross);
+    let stale: Vec<_> = plan
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.artifact_class,
+                ArtifactClass::StaleDeps | ArtifactClass::StaleIncremental
+            )
+        })
+        .map(|e| e.snapshot.path.clone())
+        .collect();
+    assert_eq!(
+        stale,
+        vec![
+            profile.join("deps/foo-1111111111111111.d"),
+            profile.join("incremental/foo-1234/s-old"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn late_fingerprint_anchor_and_later_kept_hash_are_both_observed() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("discovery_late_anchor")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    let hash = "123456789abcdef0";
+    let file = target.join(format!("debug/sample-{hash}.json"));
+    fs::create_dir_all(target.join("debug"))?;
+    fs::write(&file, b"intermediate")?;
+    let scan = || {
+        build_plan_from_roots_with_options(
+            [temp.path()],
+            PolicyKind::Balanced,
+            &ScannerOptions::default(),
+            &InventoryOptions::default(),
+            &PlannerOptions {
+                keep_rustc_hashes: vec![2],
+                ..PlannerOptions::default()
+            },
+            SystemTime::now(),
+        )
+    };
+    write_fingerprint(temp.path(), "release", "one", hash, 1)?;
+    assert_eq!(
+        entry_for(&scan()?, file.clone())?.artifact_class,
+        ArtifactClass::FingerprintGroupIntermediate
+    );
+    write_fingerprint(temp.path(), "zzz", "two", hash, 2)?;
+    assert_ne!(entry_for(&scan()?, file)?.action, PlanAction::Delete);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_alias_can_match_even_when_first_visit_is_an_existing_delete_root()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+    let temp = TestTemp::new("discovery_alias")?;
+    write_manifest(temp.path())?;
+    let target = temp.path().join("target");
+    let hash = "1111111111111111";
+    write_fingerprint(temp.path(), "debug", "sample", hash, 1)?;
+    let data = target.join("debug/.fingerprint");
+    let name = format!("side-{hash}.json");
+    fs::write(data.join(&name), b"extra")?;
+    let alias = target.join("debug/native");
+    symlink(&data, &alias)?;
+    symlink(&target, data.join("loop"))?;
+    let plan = build_plan_from_roots(
+        [temp.path()],
+        PolicyKind::Balanced,
+        &ScannerOptions::default(),
+        &InventoryOptions {
+            follow_symlinks: true,
+            ..InventoryOptions::default()
+        },
+    )?;
+    assert_eq!(
+        entry_for(&plan, alias.join(name))?.artifact_class,
+        ArtifactClass::FingerprintGroupIntermediate
+    );
+    assert!(
+        plan.entries
+            .iter()
+            .all(|e| !e.snapshot.path.starts_with(data.join("loop")))
+    );
+    Ok(())
+}
