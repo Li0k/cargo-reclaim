@@ -40,6 +40,9 @@ Regenerate older plans that contain overlapping entries before applying them.
 
 A skipped entry has the status `skip_stale_plan` in the report. cargo-reclaim does not force it.
 
+See the [trial report example](../examples/trial-report.md) to retain a plan,
+its per-entry results and a separate outcome for every supplied root.
+
 ## Review and edit a plan
 
 ```sh
