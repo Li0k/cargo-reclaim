@@ -33,6 +33,10 @@ It skips an entry when:
 - The path vanished.
 - The path became a symlink.
 - The snapshot no longer matches.
+- Another saved entry has the same path, an ancestor path, or a descendant path.
+- A directory deletion would cover a separate Cargo target.
+
+Regenerate older plans that contain overlapping entries before applying them.
 
 A skipped entry has the status `skip_stale_plan` in the report. cargo-reclaim does not force it.
 

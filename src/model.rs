@@ -103,6 +103,7 @@ pub enum PlanSkipReason {
     CargoConfigUnsupported,
     CargoConfigProblem,
     ReadError,
+    NestedTarget,
     VanishedDuringInventory,
 }
 
@@ -118,6 +119,7 @@ impl PlanSkipReason {
             Self::CargoConfigUnsupported => "cargo_config_unsupported",
             Self::CargoConfigProblem => "cargo_config_problem",
             Self::ReadError => "read_error",
+            Self::NestedTarget => "nested_target",
             Self::VanishedDuringInventory => "vanished_during_inventory",
         }
     }

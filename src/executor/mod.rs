@@ -4,7 +4,9 @@ mod revalidate;
 
 pub use report::{ApplyEntryResult, ApplyEntryStatus, ApplyReport, ApplyTotals};
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::path_safety::ProtectedPaths;
@@ -83,7 +85,44 @@ fn collect_deleted_entries(
         .collect()
 }
 
+// Older saved plans may describe a path under two different target
+// contexts, even with different actions. Block both sides before the first
+// mutation. Sorting by path components keeps each subtree contiguous.
+fn conflicting_paths(entries: &[PersistedPlanEntry]) -> Result<HashSet<PathBuf>, String> {
+    let mut conflicts = HashSet::new();
+    if !entries.iter().any(|e| e.action == "delete") {
+        return Ok(conflicts);
+    }
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let original = Path::new(&entry.snapshot.path);
+        let key = if original.is_relative() {
+            Cow::Owned(
+                std::path::absolute(original)
+                    .map_err(|e| format!("cannot resolve planned path: {e}"))?,
+            )
+        } else {
+            Cow::Borrowed(original)
+        };
+        paths.push((key, original));
+    }
+    paths.sort_unstable();
+    let mut root: Option<(&Path, &Path)> = None;
+    for (key, original) in &paths {
+        if let Some((ancestor, parent)) = root
+            && key.starts_with(ancestor)
+        {
+            conflicts.insert(parent.to_owned());
+            conflicts.insert(original.to_path_buf());
+        } else {
+            root = Some((key, original));
+        }
+    }
+    Ok(conflicts)
+}
+
 struct ApplyProtection {
+    conflicts: HashSet<PathBuf>,
     paths: ProtectedPaths,
     has_relative: bool,
     missing_inventory_skips: bool,
@@ -102,6 +141,7 @@ fn protected_paths(document: &PersistedPlan) -> Result<ApplyProtection, String> 
     let paths = ProtectedPaths::new(paths)
         .map_err(|error| format!("cannot resolve saved skip paths: {error}"))?;
     Ok(ApplyProtection {
+        conflicts: conflicting_paths(&document.body.plan.entries)?,
         paths,
         has_relative,
         missing_inventory_skips: inventory.is_none(),
@@ -111,6 +151,9 @@ fn protected_paths(document: &PersistedPlan) -> Result<ApplyProtection, String> 
 impl ApplyProtection {
     fn skip_reason(&self, entry: &PersistedPlanEntry) -> Option<String> {
         let path = Path::new(&entry.snapshot.path);
+        if self.conflicts.contains(path) {
+            return Some("overlapping entries in saved plan; regenerate the plan".into());
+        }
         // A relative exclusion saved by an older version has no recorded base
         // directory. Two relative paths still resolve against the same base;
         // an absolute deletion cannot safely be compared to that exclusion.

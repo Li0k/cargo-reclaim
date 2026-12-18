@@ -17,6 +17,12 @@ cargo-reclaim finds Cargo target directories under each root. It reports their m
 Pass `--ignore <path>` to report a path as ignored. Pass `--skip <path>` to prune a path and its descendants from the scan.
 Pass `--follow-symlinks` or `--cross-filesystems` to widen the scan.
 
+When one detected target contains another, the inner target classifies its own
+artifacts. Listing both roots gives the same inventory as scanning the parent.
+A recursive directory deletion that would include a separate target is skipped
+with reason `nested_target`. Recent writes inside the child still protect the
+parent when a keep window is enabled.
+
 ## Partial artifact cleanup
 
 A partial cleanup removes stale artifacts and keeps the active build path. The `balanced` policy trims these artifacts:

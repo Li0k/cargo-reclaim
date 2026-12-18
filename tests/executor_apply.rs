@@ -30,6 +30,59 @@ fn apply_validation_revalidates_delete_candidates_without_deleting() -> Result<(
 }
 
 #[test]
+fn legacy_duplicate_or_ancestor_cannot_override_a_preserved_entry() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("apply_conflicting_plan")?;
+    let dir = temp.path.join("bucket");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("program");
+    fs::write(&file, b"exe")?;
+    let single = persisted_plan_for_path(&file, 3)?;
+    let mut keep = single.body.plan.entries[0].clone();
+    keep.artifact_class = "final_executable".into();
+    keep.action = "preserve".into();
+    let now = UNIX_EPOCH + Duration::from_secs(1100);
+    for mut document in [single, persisted_plan_for_directory(&dir, 3, false)?] {
+        document.body.plan.input.roots = vec![temp.path.to_string_lossy().into_owned()];
+        document.body.plan.entries.push(keep.clone());
+        document.id = PlanId::from_body(&document.body)?;
+        for report in [
+            validate_persisted_plan_for_apply(&document, now)?,
+            execute_persisted_plan_apply(&document, now)?,
+        ] {
+            assert_eq!(report.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+            assert!(report.entries[0].reason.contains("overlapping entries"));
+            assert_eq!(
+                report.entries[1].status,
+                ApplyEntryStatus::NotPlannedForDeletion
+            );
+        }
+        assert_eq!(fs::read(&file)?, b"exe");
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_aggregate_cannot_delete_an_unlisted_target() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("apply_unlisted_target")?;
+    let aggregate = temp.path.join("bucket");
+    let child = aggregate.join("child");
+    fs::create_dir_all(&child)?;
+    let marker = child.join(".rustc_info.json");
+    fs::write(&marker, "{}")?;
+    let now = UNIX_EPOCH + Duration::from_secs(1100);
+    for dir in [&aggregate, &child] {
+        let mut document = persisted_plan_for_directory(dir, 2, false)?;
+        document.body.plan.input.roots = vec![temp.path.to_string_lossy().into_owned()];
+        document.id = PlanId::from_body(&document.body)?;
+        let report = execute_persisted_plan_apply(&document, now)?;
+        assert_eq!(report.entries[0].status, ApplyEntryStatus::SkipStalePlan);
+        assert!(report.entries[0].reason.contains("another Cargo target"));
+        assert!(marker.is_file());
+    }
+    Ok(())
+}
+
+#[test]
 fn apply_validation_reports_stale_plan_when_path_changes() -> Result<(), Box<dyn Error>> {
     let temp = TestTemp::new("apply_stale")?;
     let file = temp.path.join("target/debug/incremental/cache.bin");

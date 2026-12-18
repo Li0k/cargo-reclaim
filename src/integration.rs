@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -8,7 +8,9 @@ use crate::error::{ReclaimError, ReclaimResult};
 use crate::inventory::append_discovered_candidates;
 use crate::inventory::snapshot_path;
 use crate::inventory::{InventoryOptions, planner_candidates_from_target_root_with_context};
-use crate::model::{ArtifactClass, PathKind, Plan, PlanEntry, PlanInput, PlanSkip, PlanSkipReason};
+use crate::model::{
+    ArtifactClass, PathKind, Plan, PlanEntry, PlanInput, PlanSkip, PlanSkipReason, TargetEvidence,
+};
 use crate::path_safety::ProtectedPaths;
 use crate::planner::{
     ActiveObservation, PlannerCandidate, PlannerOptions, TargetContext, WholeTargetMode,
@@ -255,35 +257,21 @@ struct BuildPlanFromScanItemsActiveRequest<'a> {
     now: SystemTime,
 }
 
-fn build_plan_from_scan_items_with_active_observation_impl(
-    request: BuildPlanFromScanItemsActiveRequest<'_>,
-) -> ReclaimResult<Plan> {
-    let BuildPlanFromScanItemsActiveRequest {
-        input,
-        policy,
-        items,
-        scanner_options,
-        inventory_options,
-        planner_options,
-        active_observation,
-        now,
-    } = request;
-    let mut seen_target_roots = HashSet::new();
-    let mut candidates = Vec::new();
-    let mut skipped_paths = Vec::new();
-    let scanner_skipped_paths = &scanner_options.skipped_paths;
-    let protected_paths = ProtectedPaths::new(
-        scanner_skipped_paths
-            .iter()
-            .chain(&inventory_options.skipped_paths)
-            .map(PathBuf::as_path),
-    )
-    .map_err(|error| ReclaimError::InventoryRead {
-        path: PathBuf::from("."),
-        message: format!("cannot resolve configured skips: {error}"),
-    })?;
-    let mut protected_entries = Vec::new();
+struct InventoryRoot {
+    path: PathBuf,
+    evidence: TargetEvidence,
+    context: TargetContext,
+    parent: Option<usize>,
+    children: Vec<PathBuf>,
+}
 
+fn inventory_roots(
+    items: Vec<ScanItem>,
+    scanner_options: &ScannerOptions,
+    skipped_paths: &mut Vec<PlanSkip>,
+) -> ReclaimResult<Vec<InventoryRoot>> {
+    let mut root_ids = HashMap::new();
+    let mut targets = Vec::new();
     for item in items {
         let target_candidate = match item {
             ScanItem::TargetCandidate(target_candidate) => target_candidate,
@@ -305,23 +293,94 @@ fn build_plan_from_scan_items_with_active_observation_impl(
             continue;
         }
 
-        if !seen_target_roots.insert(target_candidate.path.clone()) {
+        // Index *eligible* roots before inventory. Repeated command-line roots
+        // and a child listed before its parent must have the same ownership.
+        let key = std::fs::canonicalize(&target_candidate.path)
+            .unwrap_or_else(|_| target_candidate.path.clone());
+        let std::collections::hash_map::Entry::Vacant(slot) = root_ids.entry(key) else {
             continue;
-        }
-
-        let target_context = target_candidate
+        };
+        slot.insert(targets.len());
+        let context = target_candidate
             .target_context
             .unwrap_or_else(|| TargetContext::new(&target_candidate.path));
+        targets.push(InventoryRoot {
+            path: target_candidate.path,
+            evidence,
+            context,
+            parent: None,
+            children: Vec::new(),
+        });
+    }
+
+    // Each inventory stops at its immediate children. Translate boundaries
+    // back to the parent's spelling even for mixed absolute/relative inputs.
+    for (key, &id) in &root_ids {
+        if let Some((base, &parent)) = key
+            .ancestors()
+            .skip(1)
+            .find_map(|p| root_ids.get(p).map(|id| (p, id)))
+        {
+            let child = targets[parent]
+                .path
+                .join(key.strip_prefix(base).expect("ancestor"));
+            targets[parent].children.push(child);
+            targets[id].parent = Some(parent);
+        }
+    }
+    Ok(targets)
+}
+
+fn build_plan_from_scan_items_with_active_observation_impl(
+    request: BuildPlanFromScanItemsActiveRequest<'_>,
+) -> ReclaimResult<Plan> {
+    let BuildPlanFromScanItemsActiveRequest {
+        input,
+        policy,
+        items,
+        scanner_options,
+        inventory_options,
+        planner_options,
+        active_observation,
+        now,
+    } = request;
+    let mut candidates = Vec::new();
+    let mut skipped_paths = Vec::new();
+    let scanner_skipped_paths = &scanner_options.skipped_paths;
+    let protected_paths = ProtectedPaths::new(
+        scanner_skipped_paths
+            .iter()
+            .chain(&inventory_options.skipped_paths)
+            .map(PathBuf::as_path),
+    )
+    .map_err(|error| ReclaimError::InventoryRead {
+        path: PathBuf::from("."),
+        message: format!("cannot resolve configured skips: {error}"),
+    })?;
+    let mut protected_entries = Vec::new();
+
+    let targets = inventory_roots(items, scanner_options, &mut skipped_paths)?;
+    let mut newest = vec![None; targets.len()];
+    let mut ranges = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        let root = &target.path;
+        let nested = &target.children;
+        let evidence = &target.evidence;
+        let target_context = &target.context;
         let mut inventory_options = inventory_options.clone();
         inventory_options
             .skipped_paths
             .extend(scanner_skipped_paths.iter().cloned());
 
+        // These exclusions belong only to this inventory and its auxiliary
+        // discovery pass. Never turn them into user skips on the child plan.
+        inventory_options.skipped_paths.extend_from_slice(nested);
+        let start = candidates.len();
         if planner_options.whole_target_mode == WholeTargetMode::Off
-            || configured_skip(&protected_paths, &target_candidate.path)?.is_some()
+            || configured_skip(&protected_paths, root)?.is_some()
         {
             let mut target_candidates = match planner_candidates_from_target_root_with_context(
-                &target_candidate.path,
+                root,
                 evidence.clone(),
                 target_context.clone(),
                 &inventory_options,
@@ -335,9 +394,9 @@ fn build_plan_from_scan_items_with_active_observation_impl(
                 }
             };
             match append_discovered_candidates(
-                &target_candidate.path,
-                &evidence,
-                &target_context,
+                root,
+                evidence,
+                target_context,
                 &inventory_options,
                 &planner_options.keep_rustc_hashes,
                 &mut target_candidates,
@@ -350,22 +409,28 @@ fn build_plan_from_scan_items_with_active_observation_impl(
                     return Err(error);
                 }
             }
-            // A build writes into its target continuously, so the newest artifact
-            // mtime across the whole target is a race-free signal of an active
-            // build — unlike the point-in-time process scan, which can be sampled
-            // in a gap between rustc invocations or miss a build driver it does
-            // not recognize. Stamp it on every candidate so the planner can
-            // protect StaleDeps/StaleIncremental (old mtimes by definition, and
-            // otherwise reliant on the racy process scan alone) while the target
-            // is active.
-            let target_newest_modified = target_candidates
+            // A child owns classification, but recent writes under it
+            // still protect the surrounding target against active cleanup.
+            let modified = target_candidates
                 .iter()
-                .filter_map(|candidate| candidate.snapshot.modified)
+                .filter_map(|c| c.snapshot.modified)
                 .max();
-            for candidate in &mut target_candidates {
-                candidate.target_newest_modified = target_newest_modified;
+            let mut owner = Some(i);
+            while let Some(id) = owner {
+                newest[id] = newest[id].max(modified);
+                owner = targets[id].parent;
             }
             for candidate in target_candidates {
+                if candidate.snapshot.path_kind == PathKind::Directory
+                    && nested
+                        .iter()
+                        .any(|p| p.starts_with(&candidate.snapshot.path))
+                {
+                    // A recursive delete cannot be scoped by subtracting
+                    // the child's byte count from its enclosing directory.
+                    skipped_paths.push(nested_target_skip(candidate.snapshot.path)?);
+                    continue;
+                }
                 if let Some(excluded) = configured_skip(&protected_paths, &candidate.snapshot.path)?
                 {
                     protected_entries.push(PlanEntry::preserved(
@@ -390,8 +455,11 @@ fn build_plan_from_scan_items_with_active_observation_impl(
                     candidates.push(candidate);
                 }
             }
+        } else if !nested.is_empty() {
+            skipped_paths.push(nested_target_skip(root.clone())?);
+            continue;
         } else {
-            let snapshot = match snapshot_path(&target_candidate.path, &inventory_options) {
+            let snapshot = match snapshot_path(root, &inventory_options) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     if push_vanished_inventory_skip(&error, &mut skipped_paths)? {
@@ -406,15 +474,21 @@ fn build_plan_from_scan_items_with_active_observation_impl(
                 protected_entries.push(PlanEntry::preserved(
                     snapshot,
                     ArtifactClass::WholeTarget,
-                    evidence,
+                    evidence.clone(),
                     reason,
                 )?);
             } else {
                 candidates.push(
-                    PlannerCandidate::new(snapshot, ArtifactClass::WholeTarget, evidence)
-                        .with_target_context(target_context),
+                    PlannerCandidate::new(snapshot, ArtifactClass::WholeTarget, evidence.clone())
+                        .with_target_context(target_context.clone()),
                 );
             }
+        }
+        ranges.push((i, start..candidates.len()));
+    }
+    for (id, range) in ranges {
+        for candidate in &mut candidates[range] {
+            candidate.target_newest_modified = newest[id];
         }
     }
 
@@ -431,6 +505,14 @@ fn build_plan_from_scan_items_with_active_observation_impl(
         plan.entries.into_iter().chain(protected_entries).collect(),
         skipped_paths,
     ))
+}
+
+fn nested_target_skip(path: PathBuf) -> ReclaimResult<PlanSkip> {
+    PlanSkip::new(
+        path,
+        PlanSkipReason::NestedTarget,
+        Some("aggregate directory contains a separately inventoried target".into()),
+    )
 }
 
 fn push_vanished_inventory_skip(

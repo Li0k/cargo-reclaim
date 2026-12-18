@@ -116,7 +116,21 @@ impl ApplyActivity {
         if result.status != ApplyEntryStatus::WouldDelete {
             return result;
         }
-        if let Some(reason) = self.skip_reason(Path::new(&entry.snapshot.path)) {
+        // A saved aggregate can cover another target even if that target
+        // contributed no entries to the old plan. Only explicit whole-target
+        // entries may remove a target root itself.
+        let path = Path::new(&entry.snapshot.path);
+        let reason = if entry.snapshot.path_kind == "directory"
+            && let Ok(absolute) = std::path::absolute(path)
+            && self.contexts.iter().any(|c| {
+                c.target_root.starts_with(&absolute)
+                    && (c.target_root != absolute || entry.artifact_class != "whole_target")
+            }) {
+            Some("directory covers another Cargo target".into())
+        } else {
+            self.skip_reason(path)
+        };
+        if let Some(reason) = reason {
             return ApplyEntryResult::new(
                 entry.snapshot.path.clone(),
                 entry.action.clone(),

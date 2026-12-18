@@ -405,6 +405,148 @@ fn entry_at<'a>(document: &'a Value, path: &Path) -> &'a Value {
 }
 
 #[test]
+fn nested_target_owns_its_outputs_for_each_root_order_and_apply() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("nested_owner")?;
+    let outer = temp.path().join("outer");
+    let inner = outer.join("custom-output");
+    for root in [&outer, &inner] {
+        fs::create_dir_all(root.join("debug/incremental"))?;
+        fs::write(root.join(".rustc_info.json"), "{}")?;
+        fs::write(root.join("debug/incremental/item"), "abc")?;
+    }
+    let binary = inner.join("debug/runner");
+    fs::write(&binary, "output")?;
+    let other = outer.join("debug/runner");
+    fs::write(&other, "parent")?;
+    let a = outer.to_str().unwrap();
+    let b = inner.to_str().unwrap();
+    let save = temp.path().join("plan.json");
+    let save = save.to_str().unwrap();
+    let child = command_json(temp.path(), &["plan", b])?;
+    let reference = entry_at(&child, &binary);
+    assert_eq!(reference["artifact_class"], "final_executable");
+    assert_eq!(reference["action"], "preserve");
+    assert_eq!(child["totals"]["total_bytes"], 11);
+    for roots in [vec![a], vec![a, b], vec![b, a]] {
+        let mut args = vec!["plan", "--policy", "balanced", "--whole-target", "off"];
+        args.extend(roots);
+        let plan = command_json(temp.path(), &args)?;
+        assert_eq!(plan["totals"]["total_bytes"], 22, "{plan}");
+        assert_eq!(plan["totals"]["delete_candidate_bytes"], 6);
+        assert_eq!(entry_at(&plan, &other)["action"], "preserve");
+        for e in child["entries"].as_array().unwrap() {
+            let matched: Vec<_> = plan["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["snapshot"]["path"] == e["snapshot"]["path"])
+                .collect();
+            assert_eq!(matched, [e]);
+        }
+    }
+    let plan = command_json(temp.path(), &["plan", a, b, "--save-plan", save])?;
+    for execute in [false, true] {
+        let mut args = vec!["apply", "--plan", save];
+        if execute {
+            args.push("--yes");
+        }
+        let report = command_json(temp.path(), &args)?;
+        assert_eq!(
+            report["totals"]["entry_count"],
+            plan["totals"]["entry_count"]
+        );
+        assert_eq!(
+            report["totals"][if execute {
+                "applied_count"
+            } else {
+                "would_delete_count"
+            }],
+            2,
+            "{report}"
+        );
+        assert_eq!(
+            entry_at(&report, &binary)["status"],
+            "not_planned_for_deletion"
+        );
+        assert_eq!(fs::read(&binary)?, b"output");
+        assert_eq!(fs::read(&other)?, b"parent");
+    }
+    assert!(!inner.join("debug/incremental").exists());
+    assert!(!outer.join("debug/incremental").exists());
+    Ok(())
+}
+
+#[test]
+fn enclosing_aggregate_cannot_remove_a_nested_target() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("nested_aggregate")?;
+    let root = temp.path().join("outer");
+    let aggregate = root.join("debug/build/pkg");
+    let child = aggregate.join("out/nested");
+    let sibling = root.join("debug/build/sibling");
+    fs::create_dir_all(child.join("debug"))?;
+    fs::create_dir_all(&sibling)?;
+    fs::write(root.join(".rustc_info.json"), "{}")?;
+    fs::write(child.join(".rustc_info.json"), "{}")?;
+    fs::write(sibling.join("obj"), "obj")?;
+    let binary = child.join("debug/app");
+    fs::write(&binary, "exe")?;
+    let save = temp.path().join("saved.json");
+    let save = save.to_str().unwrap();
+    let path = root.to_str().unwrap();
+    let plan = command_json(temp.path(), &["plan", path, "--save-plan", save])?;
+    assert_eq!(entry_at(&plan, &binary)["action"], "preserve");
+    assert_eq!(entry_at(&plan, &sibling)["action"], "delete");
+    assert!(
+        plan["skipped_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == aggregate.to_str().unwrap() && s["reason"] == "nested_target")
+    );
+    let whole = command_json(temp.path(), &["plan", path, "--whole-target", "confirm"])?;
+    assert_eq!(whole["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(entry_at(&whole, &child)["action"], "requires_confirmation");
+    let report = command_json(temp.path(), &["apply", "--plan", save, "--yes"])?;
+    assert_eq!(report["totals"]["applied_count"], 1, "{report}");
+    assert!(!sibling.exists());
+    assert_eq!(fs::read(binary)?, b"exe");
+    Ok(())
+}
+
+#[test]
+fn recent_child_write_still_guards_old_parent_candidates() -> Result<(), Box<dyn Error>> {
+    let temp = TestTemp::new("nested_recent")?;
+    let root = temp.path().join("outer");
+    let inner = root.join("child");
+    let cache = root.join("debug/incremental");
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("item"), "old")?;
+    fs::write(root.join(".rustc_info.json"), "{}")?;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400);
+    for path in [
+        cache.join("item"),
+        cache.clone(),
+        root.join(".rustc_info.json"),
+    ] {
+        fs::File::open(path)?.set_modified(old)?;
+    }
+    let args = [
+        "plan",
+        root.to_str().unwrap(),
+        "--keep-recent-writes",
+        "24h",
+    ];
+    let before = command_json(temp.path(), &args)?;
+    assert_eq!(entry_at(&before, &cache)["action"], "delete");
+    fs::create_dir_all(inner.join("debug"))?;
+    fs::write(inner.join(".rustc_info.json"), "{}")?;
+    fs::write(inner.join("debug/app"), "new")?;
+    let after = command_json(temp.path(), &args)?;
+    assert_eq!(entry_at(&after, &cache)["action"], "skip_active");
+    Ok(())
+}
+
+#[test]
 fn plan_command_prints_skipped_scan_paths_when_present() -> Result<(), Box<dyn Error>> {
     let temp = TestTemp::new("cli_plan_skip_diagnostics")?;
     write_manifest(temp.path())?;
